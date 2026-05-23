@@ -56,6 +56,8 @@ export default function CartSidebar({ isOpen, onClose, cartItems, itemLookup, ch
                           <X size={16} />
                         </button>
                       </div>
+                      
+                      
                       <div className="flex items-center justify-between mt-2">
                         <p className="font-bold text-blue-600">৳{(details.price * item.quantity).toFixed(2)}</p>
                         <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-1">

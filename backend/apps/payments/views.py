@@ -21,11 +21,26 @@ class PaymentListCreateView(generics.ListCreateAPIView):
         return queryset.filter(employee__user=user)
 
     def create(self, request, *args, **kwargs):
-        if request.user.role != "admin":
-            return Response({"detail": "Only admin can create payment records manually."}, status=status.HTTP_403_FORBIDDEN)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        payment = serializer.save()
+
+        if request.user.role == "admin":
+            payment = serializer.save()
+        elif request.user.role == "employee":
+            from apps.employees.models import Employee
+
+            try:
+                employee = Employee.objects.get(user=request.user)
+            except Employee.DoesNotExist:
+                return Response({"detail": "Employee profile not found."}, status=status.HTTP_400_BAD_REQUEST)
+
+            payment = serializer.save(employee=employee)
+            if payment.payment_method == "sslcommerz" and payment.status == "unpaid":
+                payment.status = "processing"
+                payment.save(update_fields=["status"])
+        else:
+            return Response({"detail": "Only admin can create payment records manually."}, status=status.HTTP_403_FORBIDDEN)
+
         return Response(PaymentSerializer(payment).data, status=status.HTTP_201_CREATED)
 
 
@@ -196,6 +211,8 @@ def sslcommerz_success(request):
             validation_response = {}
 
     status_value = (validation_response.get("status") or _extract_request_value(request, "status") or "").upper()
+    
+    # If we received VALID or VALIDATED, mark as paid.
     if status_value in {"VALID", "VALIDATED"}:
         payment.status = "paid"
         payment.payment_method = "sslcommerz"
@@ -213,6 +230,7 @@ def sslcommerz_success(request):
             invoice_token=_build_public_invoice_token(payment),
         )
 
+    # If the payment was not valid, mark as failed.
     payment.status = "failed"
     payment.validation_id = val_id or payment.validation_id
     payment.gateway_transaction_id = tran_id or payment.gateway_transaction_id

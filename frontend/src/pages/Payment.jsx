@@ -1,10 +1,8 @@
 import { useState, useEffect } from 'react';
 import { CreditCard, Wallet, Banknote, CheckCircle2, ChevronRight, Loader2, ArrowLeft, Plus } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
 import api from '../api';
 
 export default function Payment() {
-  const navigate = useNavigate();
   const [walletBalance, setWalletBalance] = useState(0);
   const [amount, setAmount] = useState('50.00'); // Default top-up amount
   const [paymentMethod, setPaymentMethod] = useState('');
@@ -39,7 +37,7 @@ export default function Payment() {
     try {
       const response = await api.post('payments/', {
         amount: parseFloat(amount),
-        payment_method: paymentMethod
+        payment_method: paymentMethod,
       });
       
       if (paymentMethod === 'sslcommerz') {
@@ -49,14 +47,17 @@ export default function Payment() {
           window.location.href = initRes.data.payment_url;
           return;
         }
+        setError(initRes.data.detail || 'Unable to begin SSLCommerz payment.');
+      } else {
+        setSuccess(true);
+        fetchWallet();
       }
-      
-      setSuccess(true);
-      fetchWallet();
     } catch (err) {
-      setError(err.response?.data?.detail || 'Failed to process payment');
+      setError(err.response?.data?.detail || err.message || 'Failed to process payment');
     } finally {
-      setIsProcessing(false);
+      if (paymentMethod !== 'sslcommerz') {
+        setIsProcessing(false);
+      }
     }
   };
 
@@ -83,7 +84,7 @@ export default function Payment() {
               Add More
             </button>
             <button 
-              onClick={() => navigate('/order')}
+              onClick={() => { window.location.href = '/order'; }}
               className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-medium py-3 rounded-lg transition-colors"
             >
               Order Food
@@ -97,7 +98,7 @@ export default function Payment() {
   return (
     <div className="max-w-4xl mx-auto space-y-6 slide-up">
       <div className="flex items-center gap-4 mb-6">
-        <button onClick={() => navigate(-1)} className="p-2 bg-slate-900 border border-slate-800 rounded-lg text-slate-400 hover:text-white transition-colors">
+        <button onClick={() => window.history.back()} className="p-2 bg-slate-900 border border-slate-800 rounded-lg text-slate-400 hover:text-white transition-colors">
           <ArrowLeft className="w-5 h-5" />
         </button>
         <h1 className="text-2xl font-bold text-slate-100">Wallet Top-Up</h1>

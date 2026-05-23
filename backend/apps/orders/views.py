@@ -8,6 +8,10 @@ from rest_framework.response import Response
 from .models import Order
 from .serializers import OrderCreateSerializer, OrderSerializer, OrderStatusUpdateSerializer
 
+PREPARATION_LOCK_MINUTES = 30
+CANCELLATION_WINDOW_MINUTES = 24 * 60
+LATE_CANCELLATION_REFUND_RATE = Decimal("0.75")
+
 
 class OrderViewSet(viewsets.ModelViewSet):
     queryset = (
@@ -69,20 +73,25 @@ class OrderViewSet(viewsets.ModelViewSet):
         minutes_since_order = (now - order.order_date).total_seconds() / 60
         latest_payment = order.payments.order_by("-date").first()
 
+        if minutes_since_order > CANCELLATION_WINDOW_MINUTES:
+            return Response(
+                {"detail": "You cannot cancel this product now. Orders older than 24 hours are no longer cancellable."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         refund_rate = Decimal("0.00")
         refund_note = "Order cancelled before payment completion."
 
         if order.status == "pending":
-            if minutes_since_order > 5 and user.role == "employee":
-                return Response(
-                    {"detail": "Pending orders can be cancelled with full refund within 5 minutes."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            refund_rate = Decimal("1.00")
-            refund_note = "Full refund because cancellation happened before preparation started."
+            if minutes_since_order <= PREPARATION_LOCK_MINUTES:
+                refund_rate = Decimal("1.00")
+                refund_note = "Full refund because the order was cancelled within 30 minutes."
+            else:
+                refund_rate = LATE_CANCELLATION_REFUND_RATE
+                refund_note = "Late cancellation after 30 minutes. A 25% deduction has been applied."
         elif order.status == "preparing":
-            refund_rate = Decimal("0.98")
-            refund_note = "Preparing orders refund 98% and keep a 2% service deduction."
+            refund_rate = LATE_CANCELLATION_REFUND_RATE
+            refund_note = "Preparing orders can still be cancelled, but a 25% deduction has been applied."
 
         order.status = "cancelled"
         order.updated_at = now
@@ -147,6 +156,18 @@ class OrderViewSet(viewsets.ModelViewSet):
             return Response(
                 {"detail": "Only canteen staff or admin can update order status."},
                 status=status.HTTP_403_FORBIDDEN,
+            )
+        requested_status = request.data.get("status")
+        minutes_since_order = (timezone.now() - order.order_date).total_seconds() / 60
+        if (
+            requested_status == "preparing"
+            and order.status == "pending"
+            and minutes_since_order < PREPARATION_LOCK_MINUTES
+        ):
+            remaining = max(1, int(PREPARATION_LOCK_MINUTES - minutes_since_order))
+            return Response(
+                {"detail": f"Preparation can start after 30 minutes. Try again in about {remaining} minute(s)."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
         serializer = OrderStatusUpdateSerializer(order, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)

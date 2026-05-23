@@ -11,10 +11,13 @@ class OrderItemSerializer(serializers.ModelSerializer):
     food_name = serializers.CharField(source="menu_item.food_name", read_only=True)
     meal_type = serializers.CharField(source="menu_item.meal_type", read_only=True)
     image = serializers.CharField(source="menu_item.image", read_only=True)
+    original_price = serializers.DecimalField(source="menu_item.price", max_digits=10, decimal_places=2, read_only=True)
+    discount_percentage = serializers.DecimalField(source="menu_item.discount_percentage", max_digits=5, decimal_places=2, read_only=True)
+    has_discount = serializers.BooleanField(source="menu_item.has_discount", read_only=True)
 
     class Meta:
         model = OrderItem
-        fields = ["id", "menu_item", "food_name", "meal_type", "image", "quantity", "item_price"]
+        fields = ["id", "menu_item", "food_name", "meal_type", "image", "quantity", "item_price", "original_price", "discount_percentage", "has_discount"]
         read_only_fields = ["id", "item_price"]
 
 
@@ -66,10 +69,10 @@ class OrderSerializer(serializers.ModelSerializer):
 
 
 class OrderCreateSerializer(serializers.Serializer):
-    employee = serializers.IntegerField(required=False)
+    employee = serializers.IntegerField(required=False, allow_null=True)
     items = serializers.ListField(child=serializers.DictField(), min_length=1)
     notes = serializers.CharField(required=False, allow_blank=True)
-    payment_method = serializers.CharField(required=False, default="monthly_bill")
+    payment_method = serializers.CharField(required=False, allow_blank=True, default="sslcommerz")
 
     def validate_items(self, value):
         for item in value:
@@ -85,19 +88,34 @@ class OrderCreateSerializer(serializers.Serializer):
         request = self.context["request"]
         user = request.user
         employee_id = validated_data.get("employee")
-        frontend_method = validated_data.get("payment_method", "monthly_bill")
+        frontend_method = validated_data.get("payment_method") or "sslcommerz"
 
-        # Map frontend methods to backend expected methods
-        # User wants both 'card' and 'mobile' to use SSLCommerz
+        # Map frontend methods to backend accepted payment_method values.
+        # Backend Payment model accepts: monthly_bill, cash, card, wallet, sslcommerz
+        # "cod" (Cash on Delivery) from frontend maps to "cash" — money collected at counter.
         if frontend_method in ["card", "mobile"]:
             payment_method = "sslcommerz"
+        elif frontend_method == "cod":
+            payment_method = "cash"
         else:
             payment_method = frontend_method
 
         if user.role == "employee":
             employee = Employee.objects.get(user=user)
         else:
-            employee = Employee.objects.get(id=employee_id)
+            if employee_id:
+                employee = Employee.objects.get(id=employee_id)
+            else:
+                # Auto-create or fetch an employee profile for admin/staff testing
+                employee, _ = Employee.objects.get_or_create(
+                    user=user,
+                    defaults={
+                        "employee_id": f"ADMIN-{user.id}",
+                        "name": user.get_full_name() or user.username,
+                        "email": user.email or f"{user.username}@canteen.local",
+                        "phone": getattr(user, "phone", "01700000000"),
+                    }
+                )
 
         # Determine payment status based on method
         # methods: monthly_bill, cash, card, wallet, sslcommerz
@@ -114,8 +132,9 @@ class OrderCreateSerializer(serializers.Serializer):
             for item_data in validated_data["items"]:
                 menu_item = MenuItem.objects.get(id=item_data["menu_item"])
                 quantity = int(item_data["quantity"])
-                OrderItem.objects.create(order=order, menu_item=menu_item, quantity=quantity, item_price=menu_item.price)
-                total += menu_item.price * quantity
+                effective_price = menu_item.get_effective_price()
+                OrderItem.objects.create(order=order, menu_item=menu_item, quantity=quantity, item_price=effective_price)
+                total += effective_price * quantity
             order.total_amount = total
             order.save(update_fields=["total_amount", "updated_at"])
             

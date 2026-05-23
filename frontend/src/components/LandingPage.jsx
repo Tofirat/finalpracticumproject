@@ -1,15 +1,34 @@
 import { useMemo, useState } from "react";
 import { CheckCircle2, Layers3, Minus, Plus, Search, ShoppingBag, Store } from "lucide-react";
 
-const LANDING_CATEGORIES = ["All", "Breakfast", "Lunch", "Snack", "Drinks"];
+const LANDING_CATEGORIES = ["All", "Breakfast", "Lunch", "Snack", "Drinks","Dessert","Pickles"];
 
 function FoodCard({ item, quantity, changeQuantity }) {
   const inCart = quantity > 0;
   const category = item.meal_type_display || item.meal_type || "Food";
+  const originalPrice = Number(item.price || 0);
+  const discountedPrice = Number(item.discounted_price || item.price || 0);
+  const discountPercentage = Number(item.discount_percentage || 0);
+  const hasDiscount = Boolean(item.has_discount) && discountPercentage > 0;
+
+  const handleQuantityInput = (event) => {
+    // Keep the input numeric while still allowing direct quantity edits.
+    const rawValue = event.target.value;
+    if (rawValue === "") {
+      return;
+    }
+
+    const nextQuantity = Number.parseInt(rawValue, 10);
+    if (!Number.isFinite(nextQuantity)) {
+      return;
+    }
+
+    changeQuantity(item.id, nextQuantity);
+  };
 
   return (
-    <article className="group overflow-hidden rounded-[22px] border border-slate-200 bg-white shadow-[0_10px_24px_rgba(15,23,42,0.06)] transition duration-300 hover:-translate-y-1 hover:shadow-[0_16px_36px_rgba(15,23,42,0.10)]">
-      <div className="relative h-48 overflow-hidden bg-slate-100">
+    <article className="group overflow-hidden rounded-[18px] border border-slate-200 bg-white shadow-[0_8px_20px_rgba(15,23,42,0.05)] transition duration-300 hover:-translate-y-1 hover:shadow-[0_14px_28px_rgba(15,23,42,0.08)]">
+      <div className="relative h-32 overflow-hidden bg-slate-100">
         {item.image ? (
           <img
             src={item.image}
@@ -26,65 +45,84 @@ function FoodCard({ item, quantity, changeQuantity }) {
 
         <div className={`${item.image ? "hidden" : "flex"} absolute inset-0 items-center justify-center bg-slate-100 text-slate-400`}>
           <div className="text-center">
-            <Store size={34} className="mx-auto" />
-            <p className="mt-2 text-xs font-semibold uppercase tracking-[0.2em]">No image</p>
+            <Store size={24} className="mx-auto" />
+            <p className="mt-2 text-[10px] font-semibold uppercase tracking-[0.18em]">No image</p>
           </div>
         </div>
 
-        <div className="absolute inset-x-0 top-0 flex items-start justify-between p-4">
-          <span className="rounded-full bg-white/90 px-3 py-1 text-[11px] font-bold uppercase tracking-[0.2em] text-slate-700 backdrop-blur">
+        <div className="absolute inset-x-0 top-0 flex items-start justify-between p-3">
+          <span className="rounded-full bg-white/90 px-2.5 py-1 text-[10px] font-bold uppercase tracking-[0.18em] text-slate-700 backdrop-blur">
             {category}
           </span>
-          <span className="rounded-full bg-slate-900/85 px-3 py-1.5 text-sm font-semibold text-white">
-            Tk {Number(item.price || 0).toFixed(2)}
-          </span>
+          <div className="flex flex-col items-end gap-1">
+            {hasDiscount ? (
+              <span className="rounded-full bg-rose-500/90 px-2.5 py-1 text-[10px] font-bold uppercase tracking-[0.14em] text-white">
+                {discountPercentage}% off
+              </span>
+            ) : null}
+            <span className="rounded-full bg-slate-900/85 px-2.5 py-1 text-xs font-semibold text-white">
+              Tk {discountedPrice.toFixed(2)}
+            </span>
+          </div>
         </div>
 
         {inCart ? (
-          <div className="absolute bottom-4 left-4 inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-3 py-1.5 text-xs font-bold text-white shadow-lg">
-            <CheckCircle2 size={13} />
+          <div className="absolute bottom-3 left-3 inline-flex items-center gap-1 rounded-full bg-emerald-500 px-2.5 py-1 text-[10px] font-bold text-white shadow-lg">
+            <CheckCircle2 size={11} />
             In cart
           </div>
         ) : null}
       </div>
 
-      <div className="flex h-[168px] flex-col p-4">
+      <div className="flex min-h-[182px] flex-col p-3.5 pb-5">
         <div className="flex-1">
-          <h3 className="line-clamp-2 text-[15px] font-bold tracking-tight text-slate-900">{item.food_name}</h3>
-          <p className="mt-2 line-clamp-2 text-[12px] leading-5 text-slate-500">
+          <h3 className="line-clamp-2 min-h-[2.35rem] text-[13px] font-bold leading-snug tracking-tight text-slate-900">{item.food_name}</h3>
+          <div className="mt-1.5 flex items-center gap-2">
+            <p className="text-[13px] font-bold text-[#5b50d6]">Tk {discountedPrice.toFixed(2)}</p>
+            {hasDiscount ? <p className="text-[10px] font-medium text-slate-400 line-through">Tk {originalPrice.toFixed(2)}</p> : null}
+          </div>
+          <p className="mt-1.5 line-clamp-2 min-h-[1.75rem] text-[10px] leading-relaxed text-slate-500">
             {item.description || "Fresh food for the canteen menu."}
           </p>
         </div>
 
-        <div className="mt-4">
+        <div className="mt-4 border-t border-slate-100 pt-3">
           {inCart ? (
-            <div className="flex items-center justify-between rounded-[18px] border border-slate-200 bg-slate-50 p-2">
+            <div className="flex items-center justify-between rounded-[14px] border border-slate-200 bg-slate-50 p-1.5">
               <button
-                type="button"
+                type="button"    //  Decrease quantity by 1 when "-" is clicked(for quantity decrease)
                 onClick={() => changeQuantity(item.id, quantity - 1)}
-                className="flex h-9 w-9 items-center justify-center rounded-xl bg-white text-slate-600 shadow-sm transition hover:bg-rose-50 hover:text-rose-600"
+                className="flex h-7 w-7 items-center justify-center rounded-lg bg-white text-slate-600 shadow-sm transition hover:bg-rose-50 hover:text-rose-600"
               >
-                <Minus size={16} />
+                <Minus size={14} />
               </button>
-              <div className="text-center">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-slate-400">Qty</p>
-                <p className="mt-1 text-sm font-bold text-slate-900">{quantity}</p>
+              {/* cart middle text and input field for quantity */}
+              <div className="flex flex-col items-center"> 
+                <p className="text-[9px] font-semibold uppercase tracking-[0.18em] text-slate-400">Qty</p>
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={quantity}
+                  onChange={handleQuantityInput}
+                  className="mt-0.5 h-7 w-14 rounded-lg border border-slate-200 bg-white px-1 text-center text-xs font-bold text-slate-900 outline-none transition [appearance:textfield] focus:border-[#5b50d6] focus:ring-2 focus:ring-[#5b50d6]/10 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                />
               </div>
               <button
                 type="button"
-                onClick={() => changeQuantity(item.id, quantity + 1)}
-                className="flex h-9 w-9 items-center justify-center rounded-xl bg-white text-slate-600 shadow-sm transition hover:bg-slate-100"
+                onClick={() => changeQuantity(item.id, quantity + 1)}  // Increase quantity by 1 when "+" is clicked(for quantity increase)
+                className="flex h-7 w-7 items-center justify-center rounded-lg bg-white text-slate-600 shadow-sm transition hover:bg-slate-100"
               >
-                <Plus size={16} />
+                <Plus size={14} />
               </button>
             </div>
           ) : (
             <button
               type="button"
-              onClick={() => changeQuantity(item.id, 1)}
-              className="flex w-full items-center justify-center gap-2 rounded-[18px] bg-[#5b50d6] px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-[#5b50d6]/20 transition hover:bg-[#4d43c8]"
+              onClick={() => changeQuantity(item.id, 1)} // Add to cart with quantity 1
+              className="flex w-full items-center justify-center gap-1.5 rounded-[14px] bg-[#5b50d6] px-3 py-2.5 text-xs font-semibold text-white shadow-lg shadow-[#5b50d6]/20 transition hover:bg-[#4d43c8]"
             >
-              <ShoppingBag size={16} />
+              <ShoppingBag size={14} />
               Add to cart
             </button>
           )}
@@ -93,7 +131,10 @@ function FoodCard({ item, quantity, changeQuantity }) {
     </article>
   );
 }
-
+// bg-[#ff69b4]	Hot pink
+// Light Pink	bg-[#f9a8d4]	
+// Rose Pink	bg-[#ec4899]	
+// Dark Pink	bg-[#db2777]
 export default function LandingPage({
   onNavigate,
   menuItems = [],
@@ -105,12 +146,14 @@ export default function LandingPage({
 }) {
   const [search, setSearch] = useState("");
   const [activeCategory, setActiveCategory] = useState("All");
+  const safeMenuItems = Array.isArray(menuItems) ? menuItems : [];
 
   const filteredMenu = useMemo(() => {
     const query = search.trim().toLowerCase();
-    return (menuItems || []).filter((item) => {
-      const categoryLabel = item.meal_type_display || item.meal_type || "";
-      const normalizedCategory = categoryLabel.toLowerCase() === "dinner" ? "lunch" : categoryLabel.toLowerCase();
+    return safeMenuItems.filter((item) => {
+      const mealType = (item.meal_type || "").toLowerCase();
+      const categoryLabel = (item.meal_type_display || mealType || "").toLowerCase();
+      const normalizedCategory = categoryLabel;
 
       const matchesSearch =
         !query ||
@@ -123,7 +166,7 @@ export default function LandingPage({
 
       return matchesSearch && matchesCategory;
     });
-  }, [activeCategory, menuItems, search]);
+  }, [activeCategory, safeMenuItems, search]);
 
   const currentQuantity = (id) =>
     cartItems.find((item) => String(item.menu_item) === String(id))?.quantity || 0;
@@ -147,10 +190,10 @@ export default function LandingPage({
               <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
               <input
                 type="text"
-                placeholder="Search food, category, or dishes"
+                placeholder="Search food, category, or dishes "// here for search bar in landing page
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
-                className="w-full rounded-full border border-slate-200 bg-slate-50 px-12 py-3 text-sm text-slate-700 outline-none transition focus:border-[#5b50d6] focus:bg-white focus:ring-4 focus:ring-[#5b50d6]/10"
+                className="w-full rounded-full border border-slate-200 bg-red-50 px-12 py-3 text-sm text-slate-700 outline-none transition focus:border-[#5b50d6] focus:bg-white focus:ring-4 focus:ring-[#5b50d6]/10"
               />
             </div>
           </div>
@@ -171,19 +214,24 @@ export default function LandingPage({
             <button
               type="button"
               onClick={() => onNavigate("login")}
-              className="rounded-full border border-slate-200 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 hover:text-[#5b50d6]"
+              className="rounded-full bg-[#5b50d6] px-5 py-2.5 text-sm font-semibold text-white shadow-md shadow-[#5b50d6]/20 transition hover:bg-[#4d43c8]"
             >
-              Login
+        login
             </button>
             <button
               type="button"
               onClick={() => onNavigate("register")}
-              className="rounded-full bg-[#5b50d6] px-5 py-2.5 text-sm font-semibold text-white shadow-md shadow-[#5b50d6]/20 transition hover:bg-[#4d43c8]"
-            >
-              Register
+              className="rounded-full border border-slate-200 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-100 hover:text-[#4d43c8]"
+                // className="rounded-full bg-[#5b50d6] px-5 py-2.5 text-sm font-semibold text-white shadow-md shadow-[#5b50d6]/20 transition hover:bg-[#4d43c8]"
+            
+          >register
             </button>
           </div>
         </div>
+{/* red  bg-#ef4444	
+Dark Red	bg-#dc2626
+Soft Red	bg-#f87171	
+Crimson	bg-#b91c1c */}
       </header>
 
       <main className="px-5 py-8 sm:px-6 lg:px-8">
@@ -226,7 +274,7 @@ export default function LandingPage({
             ))}
           </div>
 
-          <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 2xl:grid-cols-5">
             {filteredMenu.map((item) => (
               <FoodCard
                 key={item.id}
@@ -253,7 +301,7 @@ export default function LandingPage({
             {!isLoading && filteredMenu.length === 0 ? (
               <div className="col-span-full rounded-[28px] border border-dashed border-slate-200 bg-white px-6 py-20 text-center shadow-[0_10px_24px_rgba(15,23,42,0.04)]">
                 <p className="text-lg font-semibold text-slate-700">
-                  {menuItems.length === 0 ? "No menu items are available right now." : "No meals found for your current search."}
+                  {safeMenuItems.length === 0 ? "No menu items are available right now." : "No meals found for your current search."}
                 </p>
               </div>
             ) : null}

@@ -60,6 +60,8 @@ export default function CheckoutModal({ isOpen, onClose, cartItems, subtotal, ta
       }
     } catch (error) {
       console.error("Checkout error:", error);
+      alert("Checkout Error: " + JSON.stringify(error?.response?.data || error?.message || error));
+      setIsProcessing(false);
     } finally {
       if (!["sslcommerz"].includes(method)) {
         setIsProcessing(false);
@@ -123,7 +125,10 @@ export default function CheckoutModal({ isOpen, onClose, cartItems, subtotal, ta
                   <div key={item.menu_item} className="flex items-center justify-between text-sm gap-3">
                     <div className="flex-1 min-w-0">
                       <p className="font-semibold text-slate-800 truncate">{item.food_name}</p>
-                      <p className="text-slate-400 text-xs">Qty: {item.quantity} × ৳{item.price}</p>
+                      <div className="text-slate-400 text-xs">
+                        <span>Qty: {item.quantity} × ৳{item.price}</span>
+                        {item.has_discount ? <span className="ml-2 line-through">৳{item.original_price}</span> : null}
+                      </div>
                     </div>
                     <p className="font-bold text-slate-900 shrink-0">৳{(item.price * item.quantity).toFixed(2)}</p>
                   </div>

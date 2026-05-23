@@ -125,7 +125,19 @@ class LoginSerializer(serializers.Serializer):
     password = serializers.CharField(write_only=True)
 
     def validate(self, data):
-        user = authenticate(username=data["username"], password=data["password"])
+        username_or_email = data["username"]
+        password = data["password"]
+        user = authenticate(username=username_or_email, password=password)
+
+        if user is None:
+            # Allow login with email as well as username.
+            try:
+                user_obj = User.objects.get(email__iexact=username_or_email)
+            except User.DoesNotExist:
+                user_obj = None
+            if user_obj is not None:
+                user = authenticate(username=user_obj.username, password=password)
+
         if user is None:
             raise serializers.ValidationError({"detail": "Invalid username or password."})
         if not user.is_active:

@@ -49,7 +49,7 @@ class OrderItem(models.Model):
 
     def save(self, *args, **kwargs):
         if not self.item_price:
-            self.item_price = self.menu_item.price
+            self.item_price = self.menu_item.get_effective_price()
         super().save(*args, **kwargs)
 
     @property

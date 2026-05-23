@@ -26,13 +26,16 @@ import CartSidebar from "./components/CartSidebar";
 import CheckoutModal from "./components/CheckoutModal";
 import {
   cancelOrder,
+  clearCartItems,
   clearTokens,
   createDepartment,
   createMenuItem,
   deleteMenuItem,
+  deleteCartItem,
   createOrder,
-  fetchDailyReport,
   fetchAdminOrderReports,
+  fetchCartItems,
+  fetchDailyReport,
   fetchDashboardStats,
   fetchDepartments,
   fetchEmployees,
@@ -49,6 +52,8 @@ import {
   login,
   logout,
   register,
+  syncCartItems,
+  upsertCartItem,
   updateMenuItem,
   updateOrderStatus,
   updatePayment,
@@ -69,6 +74,8 @@ const initialData = {
 const PUBLIC_MENU_CACHE_KEY = "canteen_public_menu_cache";
 const PUBLIC_DEPARTMENTS_CACHE_KEY = "canteen_public_departments_cache";
 const CHECKOUT_INTENT_KEY = "canteen_checkout_intent";
+const LEGACY_CART_KEY = "canteen_cart";
+const GUEST_CART_KEY = "canteen_cart_guest";
 
 const employeeTabs = [
   { key: "overview", label: "Dashboard", icon: LayoutDashboard },
@@ -108,10 +115,24 @@ function buildFormData(payload) {
   Object.entries(payload).forEach(([key, value]) => {
     // Standardize file detection and handle nulls
     if (value === undefined || value === null) return;
+    if (key === "discount_percentage" && value === "") {
+      formData.append(key, "0");
+      return;
+    }
     if (typeof value === "string" && value === "") return;
     formData.append(key, value);
   });
   return formData;
+}
+
+function normalizeMenuPayload(payload) {
+  return {
+    ...payload,
+    discount_percentage:
+      payload.discount_percentage === "" || payload.discount_percentage === undefined || payload.discount_percentage === null
+        ? 0
+        : payload.discount_percentage,
+  };
 }
 
 function readPaymentResultFromUrl() {
@@ -130,6 +151,65 @@ function readPaymentResultFromUrl() {
     invoiceToken,
     invoiceUrl: paymentId && invoiceToken ? getPublicInvoiceUrl(paymentId, invoiceToken) : null,
   };
+}
+
+function getCartStorageKey(currentUser) {
+  // Guests and signed-in users use different storage keys so carts never mix.
+  if (currentUser?.id) return `canteen_cart_user_${currentUser.id}`;
+  if (currentUser?.username) return `canteen_cart_user_${currentUser.username}`;
+  return GUEST_CART_KEY;
+}
+
+function readCartFromStorage(currentUser) {
+  try {
+    const scopedKey = getCartStorageKey(currentUser);
+    const saved = localStorage.getItem(scopedKey);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+
+    if (!currentUser) {
+      // Migrate the old shared cart key into the guest key one time.
+      const legacy = localStorage.getItem(LEGACY_CART_KEY);
+      if (legacy) {
+        const parsedLegacy = JSON.parse(legacy);
+        const normalizedLegacy = Array.isArray(parsedLegacy) ? parsedLegacy : [];
+        localStorage.setItem(GUEST_CART_KEY, JSON.stringify(normalizedLegacy));
+        localStorage.removeItem(LEGACY_CART_KEY);
+        return normalizedLegacy;
+      }
+    }
+
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCartToStorage(currentUser, items) {
+  try {
+    localStorage.setItem(getCartStorageKey(currentUser), JSON.stringify(items));
+    localStorage.removeItem(LEGACY_CART_KEY);
+  } catch {
+    // ignore storage issues
+  }
+}
+
+const EMPLOYEE_CANCELLATION_WINDOW_MINUTES = 24 * 60;
+
+function getPaymentDisplayStatus(payment) {
+  const normalizedStatus = String(payment?.status || "unpaid").toLowerCase();
+  const normalizedOrderStatus = String(payment?.order_status || payment?.status_key || "").toLowerCase();
+  const refundFee = Number(payment?.refund_fee || 0);
+  const refundedAmount = Number(payment?.refunded_amount || 0);
+  if (normalizedOrderStatus === "cancelled" && ["paid", "refunded"].includes(normalizedStatus)) {
+    return refundFee === 0 && refundedAmount >= 0 ? "Returned Fund (Full)" : "Returned Fund (75%)";
+  }
+  if (normalizedStatus === "paid") return "Paid";
+  if (normalizedStatus === "refunded") return refundFee === 0 ? "Returned Fund (Full)" : "Returned Fund (75%)";
+  if (["cancelled", "processing", "failed", "overdue", "unpaid"].includes(normalizedStatus)) return "Unpaid";
+  return "Unpaid";
 }
 
 function PaymentResultScreen({ result, user, onContinue }) {
@@ -278,7 +358,7 @@ function AuthScreen({ onLogin, onRegister, departments, loading, error, initialM
         {mode === "login" ? (
           <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); onLogin(loginForm); }}>
             <div className="space-y-1.5 mt-2">
-              <label className="text-sm font-semibold text-slate-700">Username</label>
+              <label className="text-sm font-semibold text-slate-700">Username or email</label>
               <input className="w-full rounded-2xl border border-slate-200 bg-slate-50/50 px-4 py-3.5 text-sm text-slate-900 outline-none transition focus:border-indigo-400 focus:bg-white" value={loginForm.username} onChange={(event) => setLoginForm((current) => ({ ...current, username: event.target.value }))} />
             </div>
             <div className="space-y-1.5 mt-2">
@@ -449,6 +529,7 @@ function Shell({ brand, title, user, tabs, activeTab, onChangeTab, onLogout, car
 
 function EmployeeDashboard({ user, data, activeTab, onChangeTab, onLogout, onStartPayment, onCancelOrder, onUpdateProfile, isUploadingProfile, cartItems, changeQuantity, cartItemCount, onOpenCart, getInvoiceUrl }) {
   const profile = data.employeeProfile || user.employee_profile;
+  const menuItems = Array.isArray(data.menuItems) ? data.menuItems : []; 
   const [topSearch, setTopSearch] = useState("");
   const deferredTopSearch = useDeferredValue(topSearch);
   // Count only orders placed in the current calendar month
@@ -475,13 +556,20 @@ function EmployeeDashboard({ user, data, activeTab, onChangeTab, onLogout, onSta
     return true;
   });
   const normalizedTopSearch = deferredTopSearch.toLowerCase();
-  const filteredMenuItems = data.menuItems.filter((item) => !normalizedTopSearch || item.food_name?.toLowerCase().includes(normalizedTopSearch) || item.meal_type_display?.toLowerCase().includes(normalizedTopSearch) || item.meal_type?.toLowerCase().includes(normalizedTopSearch));
+  const filteredMenuItems = menuItems.filter((item) => !normalizedTopSearch || item.food_name?.toLowerCase().includes(normalizedTopSearch) || item.meal_type_display?.toLowerCase().includes(normalizedTopSearch) || item.meal_type?.toLowerCase().includes(normalizedTopSearch));
   const filteredOrders = data.orders.filter((order) => !normalizedTopSearch || String(order.id).includes(normalizedTopSearch) || order.status?.toLowerCase().includes(normalizedTopSearch) || order.items?.some((item) => item.food_name?.toLowerCase().includes(normalizedTopSearch)));
   const searchedPayments = filteredPayments.filter((payment) => !normalizedTopSearch || payment.invoice_number?.toLowerCase().includes(normalizedTopSearch) || payment.status?.toLowerCase().includes(normalizedTopSearch));
-  const canCancelOrder = (order) => ["pending", "preparing"].includes(order.status);
+  const getOrderAgeMinutes = (order) => {
+    const orderedAt = order?.order_date ? new Date(order.order_date).getTime() : null;
+    if (!orderedAt) return 0;
+    return (Date.now() - orderedAt) / 60000;
+  };
+  const isPastCancellationWindow = (order) => getOrderAgeMinutes(order) > EMPLOYEE_CANCELLATION_WINDOW_MINUTES;
+  const canCancelOrder = (order) => ["pending", "preparing"].includes(order.status) && !isPastCancellationWindow(order);
   const getCancellationHint = (order) => {
-    if (order.status === "pending") return "Full refund within 5 minutes before preparation starts.";
-    if (order.status === "preparing") return "Refund available with 2% deduction.";
+    if (isPastCancellationWindow(order)) return "This order is older than 24 hours, so it can no longer be cancelled.";
+    if (order.status === "pending") return "Full refund within 30 minutes. After 30 minutes, 25% will be deducted.";
+    if (order.status === "preparing") return "Cancellation is still possible, but 25% will be deducted.";
     return "";
   };
   const topSearchPlaceholder = activeTab === "menu"
@@ -668,6 +756,11 @@ function EmployeeDashboard({ user, data, activeTab, onChangeTab, onLogout, onSta
                       Cancel Order
                     </button>
                   </div>
+                ) : ["pending", "preparing"].includes(order.status) ? (
+                  <div className="mt-4 rounded-[18px] border border-slate-200 bg-slate-50 px-4 py-3">
+                    <p className="text-sm font-semibold text-slate-700">Cancellation closed</p>
+                    <p className="mt-1 text-xs text-slate-500">{getCancellationHint(order)}</p>
+                  </div>
                 ) : null}
               </div>
             ))}
@@ -713,13 +806,19 @@ function EmployeeDashboard({ user, data, activeTab, onChangeTab, onLogout, onSta
                   <div>
                     <p className="font-mono text-lg font-semibold text-slate-900">{payment.invoice_number}</p>
                     <p className="mt-1 text-sm text-slate-500">Billing month: {new Date(payment.billing_month).toLocaleDateString()} • Method: {payment.payment_method}</p>
+                    {String(payment.status || "").toLowerCase() === "refunded" ? (
+                      <p className="mt-1 text-xs text-slate-500">
+                        Returned: ৳{Number(payment.refunded_amount || 0).toFixed(2)}
+                        {Number(payment.refund_fee || 0) > 0 ? ` • Deducted: ৳${Number(payment.refund_fee || 0).toFixed(2)}` : " • No deduction"}
+                      </p>
+                    ) : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-4">
-                    <StatusBadge status={payment.status} />
+                    <StatusBadge status={getPaymentDisplayStatus(payment)} />
                     <span className="text-lg font-semibold text-slate-900">৳{payment.amount}</span>
-                    {getInvoiceUrl && (
+                    {(payment.public_invoice_url || getInvoiceUrl) && (
                       <a
-                        href={getInvoiceUrl(payment.id)}
+                        href={payment.public_invoice_url || getInvoiceUrl(payment.id)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="flex items-center gap-1.5 rounded-xl bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-600 transition hover:bg-indigo-100"
@@ -822,6 +921,9 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
       : activeTab === "payments"
         ? "Search payments..."
         : "Search admin data...";
+  function canAdminMarkPaid(payment) {
+    return ["unpaid", "processing", "failed", "overdue", "cancelled"].includes(String(payment?.status || "").toLowerCase());
+  }
 
   const filteredEmployees = data.employees.filter(e => {
     const q = deferredEmpSearch.toLowerCase();
@@ -833,10 +935,10 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
   });
   const filteredPayments = data.payments.filter(p => {
     const q = deferredPaySearch.toLowerCase();
-    return !q || p.invoice_number?.toLowerCase().includes(q) || p.employee_name?.toLowerCase().includes(q) || p.status?.toLowerCase().includes(q);
+    return !q || p.invoice_number?.toLowerCase().includes(q) || p.employee_name?.toLowerCase().includes(q) || p.status?.toLowerCase().includes(q) || getPaymentDisplayStatus(p).toLowerCase().includes(q);
   });
   const [departmentForm, setDepartmentForm] = useState({ department_name: "", description: "" });
-  const [menuForm, setMenuForm] = useState({ food_name: "", meal_type: "lunch", description: "", price: "", image: null, availability_date: "", is_available: true });
+  const [menuForm, setMenuForm] = useState({ food_name: "", meal_type: "lunch", description: "", price: "", discount_percentage: "", image: null, availability_date: "", is_available: true });
   const [editingMenuId, setEditingMenuId] = useState(null);
   const [updatingImageId, setUpdatingImageId] = useState(null);
   const menuPreviewImage = useMemo(() => {
@@ -909,14 +1011,14 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
   }, { quantity: 0, total: 0 });
 
   const exportReportCsv = () => {
-    const headers = ["Order ID", "Employee Name", "Food Item(s)", "Quantity", "Total Price", "Payment Method", "Order Status", "Order Date & Time"];
+    const headers = ["Order ID", "Employee Name", "Food Item(s)", "Quantity", "Total Price", "Payment", "Order Status", "Order Date & Time"];
     const rows = searchedReportRows.map((row) => [
       row.order_id,
       row.employee_name,
       row.food_items,
       row.quantity,
       row.total_price,
-      row.payment_method,
+      row.payment_display_status || "Unpaid",
       row.status,
       new Date(row.created_at).toLocaleString(),
     ]);
@@ -947,7 +1049,7 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
         <td>${row.food_items}</td>
         <td>${row.quantity}</td>
         <td>৳${Number(row.total_price || 0).toFixed(2)}</td>
-        <td>${row.payment_method}</td>
+        <td>${row.payment_display_status || "Unpaid"}</td>
         <td>${row.status}</td>
         <td>${new Date(row.created_at).toLocaleString()}</td>
       </tr>
@@ -1079,27 +1181,29 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
           <div className="grid gap-6 2xl:grid-cols-[0.82fr_1.18fr]">
             <form
               className="grid gap-4 md:grid-cols-2"
-              onSubmit={(event) => {
+              onSubmit={async (event) => {
                 event.preventDefault();
-                if (editingMenuId && !updatingImageId) {
-                  onUpdateMenu(editingMenuId, menuForm).then(() => {
-                    setMenuForm({ food_name: "", meal_type: "lunch", description: "", price: "", image: null, availability_date: "", is_available: true });
+                try {
+                  if (editingMenuId && !updatingImageId) {
+                    await onUpdateMenu(editingMenuId, menuForm);
+                    setMenuForm({ food_name: "", meal_type: "lunch", description: "", price: "", discount_percentage: "", image: null, availability_date: "", is_available: true });
                     setEditingMenuId(null);
-                  });
-                } else {
-                  onCreateMenu(menuForm).then(() =>
-                    setMenuForm({ food_name: "", meal_type: "lunch", description: "", price: "", image: null, availability_date: "", is_available: true }),
-                  );
+                  } else {
+                    await onCreateMenu(menuForm);
+                    setMenuForm({ food_name: "", meal_type: "lunch", description: "", price: "", discount_percentage: "", image: null, availability_date: "", is_available: true });
+                  }
+                } catch (error) {
+                  // Keep the current form values so admin can correct and resubmit.
                 }
               }}
             >
               <div className="md:col-span-2 rounded-[28px] border border-slate-200 bg-slate-50 p-5 flex justify-between items-center">
                 <div>
                   <p className="text-lg font-semibold text-slate-900">{editingMenuId && !updatingImageId ? "Edit menu item" : "Create a menu item"}</p>
-                  <p className="mt-1 text-sm leading-6 text-slate-500">Add or edit the food name, price, meal type, description, and active visibility.</p>
+                  <p className="mt-1 text-sm leading-6 text-slate-500">Add or edit the food name, original price, discount percentage, meal type, description, and active visibility.</p>
                 </div>
                 {editingMenuId && !updatingImageId && (
-                  <button type="button" onClick={() => { setEditingMenuId(null); setMenuForm({ food_name: "", meal_type: "lunch", description: "", price: "", image: null, availability_date: "", is_available: true }); }} className="text-sm font-semibold text-slate-500 hover:text-slate-800">Cancel Edit</button>
+                  <button type="button" onClick={() => { setEditingMenuId(null); setMenuForm({ food_name: "", meal_type: "lunch", description: "", price: "", discount_percentage: "", image: null, availability_date: "", is_available: true }); }} className="text-sm font-semibold text-slate-500 hover:text-slate-800">Cancel Edit</button>
                 )}
               </div>
 
@@ -1120,10 +1224,13 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
                   value={menuForm.meal_type}
                   onChange={(event) => setMenuForm((current) => ({ ...current, meal_type: event.target.value }))}
                 >
-                  <option value="breakfast">Breakfast</option>
+                  <option value="breakfast">Breakfast</option> {/* for adding new  item on admin */}
                   <option value="lunch">Lunch</option>
                   <option value="dinner">Dinner</option>
                   <option value="snack">Snack</option>
+                  <option value="drinks">Drinks</option>
+                  <option value="dessert">Dessert</option>
+                  <option value="pickles">Pickles</option>
                 </select>
               </div>
 
@@ -1135,6 +1242,21 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
                   value={menuForm.price}
                   onChange={(event) => setMenuForm((current) => ({ ...current, price: event.target.value }))}
                 />
+              </div>
+
+              <div>
+                <label className="mb-2 block text-sm font-semibold text-slate-700">Discount %</label>
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.01"
+                  className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-slate-800 outline-none transition focus:border-violet-400"
+                  placeholder="25"
+                  value={menuForm.discount_percentage}
+                  onChange={(event) => setMenuForm((current) => ({ ...current, discount_percentage: event.target.value }))}
+                />
+                <p className="mt-2 text-xs text-slate-400">Set 0 to remove the discount. Example: 25 means the item sells at 25% off. Clearing this field will also remove the discount.</p>
               </div>
 
               <label className="md:col-span-2 block cursor-pointer overflow-hidden rounded-[28px] border border-slate-200 bg-white transition hover:border-violet-300">
@@ -1201,29 +1323,41 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
                 <p className="mt-1 text-sm leading-6 text-slate-500">Each card keeps a fixed picture zone and wraps long names properly, so the writing never overlaps the image or price.</p>
               </div>
 
-              <div className="grid gap-4 md:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
                 {data.menuItems.map((item) => (
-                  <div key={item.id} className="overflow-hidden rounded-[28px] border border-slate-200 bg-white shadow-sm">
-                    <div className="border-b border-slate-100 bg-slate-50 p-4">
+                  <div key={item.id} className="overflow-hidden rounded-[20px] border border-slate-200 bg-white shadow-sm">
+                    <div className="border-b border-slate-100 bg-slate-50 p-3">
                       <UploadImageFrame
                         src={item.image}
                         alt={item.food_name}
                         label={item.food_name}
                         sublabel="No food image uploaded yet"
-                        className="h-44 w-full rounded-[22px] object-cover"
+                        className="h-28 w-full rounded-[16px] object-cover"
                         loading={updatingImageId === item.id}
                       />
                     </div>
-                    <div className="space-y-3 p-5">
+                    <div className="space-y-2.5 p-3.5">
                       <div className="flex items-start justify-between gap-3">
-                        <h3 className="max-w-[70%] break-words text-lg font-semibold leading-6 text-slate-900">{item.food_name}</h3>
-                        <span className="shrink-0 rounded-xl bg-indigo-50 px-3 py-2 text-sm font-semibold text-indigo-700">${item.price}</span>
+                        <h3 className="max-w-[66%] break-words text-[14px] font-semibold leading-5 text-slate-900">{item.food_name}</h3>
+                        <div className="shrink-0 text-right">
+                          {Number(item.discount_percentage || 0) > 0 ? (
+                            <>
+                              <p className="text-xs font-semibold text-rose-500 line-through">৳{Number(item.price || 0).toFixed(2)}</p>
+                              <span className="inline-flex rounded-xl bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-700">৳{Number(item.discounted_price || item.price || 0).toFixed(2)}</span>
+                            </>
+                          ) : (
+                            <span className="inline-flex rounded-xl bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-700">৳{Number(item.price || 0).toFixed(2)}</span>
+                          )}
+                        </div>
                       </div>
-                      <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">{item.meal_type_display}</p>
-                      <p className="min-h-[48px] break-words text-sm leading-6 text-slate-500">{item.description || "No description added yet."}</p>
-                      <div className="flex flex-wrap items-center justify-between border-t border-slate-100 pt-3">
-                        <div className="flex items-center gap-2">
-                          <label className="cursor-pointer rounded-lg bg-slate-100 px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600 transition hover:bg-slate-200">
+                      {Number(item.discount_percentage || 0) > 0 ? (
+                        <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-emerald-600">{Number(item.discount_percentage)}% off</p>
+                      ) : null}
+                      <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">{item.meal_type_display}</p>
+                      <p className="min-h-[38px] break-words text-[12px] leading-5 text-slate-500">{item.description || "No description added yet."}</p>
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
+                        <div className="flex items-center gap-1.5">
+                          <label className="cursor-pointer rounded-lg bg-slate-100 px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-600 transition hover:bg-slate-200">
                             Photo
                             <input type="file" accept="image/*" className="hidden" onChange={(event) => {
                               const file = event.target.files?.[0];
@@ -1235,12 +1369,20 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
                           </label>
                           <button onClick={() => {
                             setEditingMenuId(item.id);
-                            setMenuForm({ food_name: item.food_name, meal_type: item.meal_type, description: item.description || "", price: item.price, image: null, availability_date: item.availability_date || "", is_available: item.is_available !== false });
+                            setMenuForm({ food_name: item.food_name, meal_type: item.meal_type, description: item.description || "", price: item.price, discount_percentage: item.discount_percentage || "", image: null, availability_date: item.availability_date || "", is_available: item.is_available !== false });
                             window.scrollTo({ top: 0, behavior: 'smooth' });
-                          }} className="rounded-lg bg-indigo-50 px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-indigo-600 transition hover:bg-indigo-100">Edit</button>
+                          }} className="rounded-lg bg-indigo-50 px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-indigo-600 transition hover:bg-indigo-100">Edit</button>
+                          {Number(item.discount_percentage || 0) > 0 ? (
+                            <button
+                              onClick={() => onUpdateMenu(item.id, { discount_percentage: 0 })}
+                              className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-amber-700 transition hover:bg-amber-100"
+                            >
+                              Remove Discount
+                            </button>
+                          ) : null}
                           <button onClick={() => {
                             if (window.confirm(`Delete ${item.food_name}?`)) onDeleteMenu(item.id);
-                          }} className="rounded-lg bg-rose-50 px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-rose-600 transition hover:bg-rose-100">Delete</button>
+                          }} className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-rose-600 transition hover:bg-rose-100">Delete</button>
                         </div>
                         <label className="flex cursor-pointer items-center gap-2">
                           <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Active</span>
@@ -1293,16 +1435,22 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
                 <div>
                   <p className="text-lg font-semibold text-slate-900">{payment.employee_name}</p>
                   <p className="mt-1 text-sm text-slate-500">Invoice {payment.invoice_number} • ৳{payment.amount}</p>
+                  {String(payment.status || "").toLowerCase() === "refunded" ? (
+                    <p className="mt-1 text-xs text-slate-500">
+                      Returned: ৳{Number(payment.refunded_amount || 0).toFixed(2)}
+                      {Number(payment.refund_fee || 0) > 0 ? ` • Deducted: ৳${Number(payment.refund_fee || 0).toFixed(2)}` : " • No deduction"}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
-                  <StatusBadge status={payment.status} />
+                  <StatusBadge status={getPaymentDisplayStatus(payment)} />
                   <span className="font-semibold text-slate-900">৳{payment.amount}</span>
-                  {getInvoiceUrl && (
-                    <a href={getInvoiceUrl(payment.id)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1.5 rounded-xl bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-600 hover:bg-indigo-100 transition">
-                      <Receipt size={12} /> Invoice
-                    </a>
-                  )}
-                  {payment.status !== "paid" && (
+                    {(payment.public_invoice_url || getInvoiceUrl) && (
+                      <a href={payment.public_invoice_url || getInvoiceUrl(payment.id)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1.5 rounded-xl bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-600 hover:bg-indigo-100 transition">
+                        <Receipt size={12} /> Invoice
+                      </a>
+                    )}
+                  {canAdminMarkPaid(payment) && (
                     <button onClick={() => onMarkPaid(payment.id)} className="rounded-2xl bg-violet-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-violet-500 transition">Mark Paid</button>
                   )}
                 </div>
@@ -1338,9 +1486,9 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
                 <option value="">All Payments</option>
                 <option value="sslcommerz">SSLCommerz</option>
                 <option value="cash">Cash</option>
-                <option value="monthly_bill">Monthly Bill</option>
+                {/* <option value="monthly_bill">Monthly Bill</option>
                 <option value="wallet">Wallet</option>
-                <option value="card">Card</option>
+                <option value="card">Card</option> */}
               </select>
               <button onClick={exportReportCsv} className="rounded-2xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-emerald-700">Export CSV</button>
               <button onClick={exportReportPdf} className="rounded-2xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-700">Export PDF</button>
@@ -1393,7 +1541,9 @@ function AdminDashboard({ user, data, activeTab, onChangeTab, onLogout, onCreate
                           <td className="px-4 py-4 text-slate-600">{row.food_items || "—"}</td>
                           <td className="px-4 py-4 font-semibold text-slate-900">{row.quantity}</td>
                           <td className="px-4 py-4 font-semibold text-slate-900">৳{Number(row.total_price || 0).toFixed(2)}</td>
-                          <td className="px-4 py-4 text-slate-600">{row.payment_method}</td>
+                          <td className="px-4 py-4">
+                            <StatusBadge status={row.payment_display_status || "Unpaid"} />
+                          </td>
                           <td className="px-4 py-4">
                             <span className={`rounded-full px-3 py-1 text-xs font-bold ${
                               row.status_key === "served"
@@ -1448,6 +1598,12 @@ function StaffDashboard({ user, data, activeTab, onChangeTab, onLogout, onUpdate
   const pending = data.orders.filter((order) => order.status === "pending").length;
   const preparing = data.orders.filter((order) => order.status === "preparing").length;
   const served = data.orders.filter((order) => order.status === "served").length;
+  const canStartPreparing = (order) => (Date.now() - new Date(order.order_date).getTime()) / 60000 >= 30;
+  const getPrepareWaitText = (order) => {
+    const minutesPassed = (Date.now() - new Date(order.order_date).getTime()) / 60000;
+    const remaining = Math.max(1, Math.ceil(30 - minutesPassed));
+    return `Prepare available in ${remaining} min`;
+  };
 
   const searchedOrders = data.orders.filter(o => {
     const q = deferredOrderSearch.toLowerCase();
@@ -1474,7 +1630,16 @@ function StaffDashboard({ user, data, activeTab, onChangeTab, onLogout, onUpdate
                     </div>
                     <div className="flex items-center gap-3">
                       <StatusBadge status={order.status} />
-                      {order.status === "pending" && <button onClick={() => onUpdateStatus(order.id, "preparing")} className="rounded-2xl bg-sky-600 px-4 py-3 text-sm font-semibold text-white hover:bg-sky-700 transition">Start Preparing</button>}
+                      {order.status === "pending" && (
+                        <button
+                          onClick={() => onUpdateStatus(order.id, "preparing")}
+                          disabled={!canStartPreparing(order)}
+                          className={`rounded-2xl px-4 py-3 text-sm font-semibold text-white transition ${canStartPreparing(order) ? "bg-sky-600 hover:bg-sky-700" : "cursor-not-allowed bg-slate-300"}`}
+                          title={!canStartPreparing(order) ? getPrepareWaitText(order) : "Start Preparing"}
+                        >
+                          {canStartPreparing(order) ? "Start Preparing" : getPrepareWaitText(order)}
+                        </button>
+                      )}
                       {order.status === "preparing" && <button onClick={() => onUpdateStatus(order.id, "served")} className="rounded-2xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-700 transition">Mark Served</button>}
                     </div>
                   </div>
@@ -1523,7 +1688,14 @@ function StaffDashboard({ user, data, activeTab, onChangeTab, onLogout, onUpdate
                         </button>
                       )}
                       {order.status === "pending" && (
-                        <button onClick={() => onUpdateStatus(order.id, "preparing")} className="rounded-2xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-700 transition">Preparing</button>
+                        <button
+                          onClick={() => onUpdateStatus(order.id, "preparing")}
+                          disabled={!canStartPreparing(order)}
+                          className={`rounded-2xl px-4 py-2.5 text-sm font-semibold text-white transition ${canStartPreparing(order) ? "bg-sky-600 hover:bg-sky-700" : "cursor-not-allowed bg-slate-300"}`}
+                          title={!canStartPreparing(order) ? getPrepareWaitText(order) : "Preparing"}
+                        >
+                          {canStartPreparing(order) ? "Preparing" : getPrepareWaitText(order)}
+                        </button>
                       )}
                       {order.status === "preparing" && (
                         <button onClick={() => onUpdateStatus(order.id, "served")} className="rounded-2xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 transition">Served</button>
@@ -1569,42 +1741,69 @@ export default function App() {
   const [activeTab, setActiveTab] = useState("overview");
   const [paymentResult, setPaymentResult] = useState(() => readPaymentResultFromUrl());
 
-  const [cartItems, setCartItems] = useState(() => {
-    try {
-      const saved = localStorage.getItem("canteen_cart");
-      return saved ? JSON.parse(saved) : [];
-    } catch { return []; }
-  });
+  const [cartItems, setCartItems] = useState(() => readCartFromStorage(null));
   const [isCartSidebarOpen, setIsCartSidebarOpen] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [isUploadingProfile, setIsUploadingProfile] = useState(false);
 
   const cartItemCount = cartItems.reduce((acc, i) => acc + i.quantity, 0);
-  const menuItemLookup = useMemo(() => data.menuItems.reduce((acc, item) => {
+  const menuItems = Array.isArray(data.menuItems) ? data.menuItems : [];
+  const menuItemLookup = useMemo(() => menuItems.reduce((acc, item) => {
     acc[item.id] = item;
     return acc;
-  }, {}), [data.menuItems]);
+  }, {}), [menuItems]);
   const checkoutItems = useMemo(() => cartItems.map((item) => ({
     ...item,
     food_name: menuItemLookup[item.menu_item]?.food_name,
-    price: Number(menuItemLookup[item.menu_item]?.price || 0),
+    price: Number(menuItemLookup[item.menu_item]?.discounted_price || menuItemLookup[item.menu_item]?.price || 0),
+    original_price: Number(menuItemLookup[item.menu_item]?.price || 0),
+    discount_percentage: Number(menuItemLookup[item.menu_item]?.discount_percentage || 0),
+    has_discount: Boolean(menuItemLookup[item.menu_item]?.has_discount),
   })), [cartItems, menuItemLookup]);
 
-  const changeQuantity = (menuItemId, quantity) => {
+  const changeQuantity = async (menuItemId, quantity) => {
     quantity = Math.max(0, quantity);
-    setCartItems(current => {
+
+    if (user?.role === "employee") {
+      try {
+        // Logged-in employees persist cart updates to the backend cart table.
+        const existing = cartItems.find((item) => String(item.menu_item) === String(menuItemId));
+        let next;
+
+        if (quantity === 0) {
+          if (existing?.id) {
+            await deleteCartItem(existing.id);
+          }
+          next = cartItems.filter((item) => String(item.menu_item) !== String(menuItemId));
+        } else {
+          const saved = await upsertCartItem({ menu_item_id: menuItemId, quantity });
+          next = existing
+            ? cartItems.map((item) => (String(item.menu_item) === String(menuItemId) ? saved : item))
+            : [saved, ...cartItems];
+        }
+
+        setCartItems(next);
+        writeCartToStorage(user, next);
+      } catch (err) {
+        setError(getApiError(err, "Unable to update cart right now."));
+      }
+      return;
+    }
+
+    // Guests keep a temporary cart locally until they log in or register.
+    setCartItems((current) => {
       let next;
-      const existing = current.find(i => i.menu_item === menuItemId);
+      const existing = current.find((item) => item.menu_item === menuItemId);
       if (!existing && quantity > 0) next = [...current, { menu_item: menuItemId, quantity }];
-      else if (existing && quantity === 0) next = current.filter(i => i.menu_item !== menuItemId);
-      else next = current.map(i => i.menu_item === menuItemId ? { ...i, quantity } : i);
-      
-      localStorage.setItem("canteen_cart", JSON.stringify(next));
+      else if (existing && quantity === 0) next = current.filter((item) => item.menu_item !== menuItemId);
+      else next = current.map((item) => (item.menu_item === menuItemId ? { ...item, quantity } : item));
+
+      writeCartToStorage(user, next);
       return next;
     });
   };
 
-  const cartSubtotal = cartItems.reduce((sum, item) => sum + Number(menuItemLookup[item.menu_item]?.price || 0) * item.quantity, 0);
+  const cartSubtotal = cartItems.reduce((sum, item) => sum + Number(menuItemLookup[item.menu_item]?.discounted_price || menuItemLookup[item.menu_item]?.price || 0) * item.quantity, 0);
   const cartTax = cartSubtotal * 0.05;
   const cartTotal = cartSubtotal + cartTax;
 
@@ -1661,17 +1860,24 @@ export default function App() {
 
   const handleConfirmOrder = async ({ method, paymentDetails }) => {
     const employeeId = String(user.employee_profile?.id || data.employees[0]?.id || "");
+    // Map frontend method names to backend-accepted payment_method values
+    // Backend accepts: monthly_bill, cash, card, wallet, sslcommerz
+    // "cod" from CheckoutModal means Cash on Delivery → maps to "cash"
+    const backendMethod = method === "cod" ? "cash" : method;
     const payload = { 
       employee: employeeId, 
       items: cartItems, 
       notes: `Payment: ${method}${paymentDetails ? ` (Details provided)` : ""}`,
-      payment_method: method 
+      payment_method: backendMethod 
     };
     
     try {
       const order = await createOrder(payload);
       setCartItems([]);
-      localStorage.removeItem("canteen_cart");
+      if (user?.role === "employee") {
+        await clearCartItems();
+      }
+      writeCartToStorage(user, []);
       
       if (["card", "mobile", "sslcommerz"].includes(method)) {
         if (order.latest_payment_id) {
@@ -1679,16 +1885,16 @@ export default function App() {
             await handleStartPayment(order.latest_payment_id);
           } catch (payErr) {
             console.error("Payment initiation failed:", payErr);
-            setMessage("Order placed, but redirected to dashboard. You can complete payment from 'My Orders' anytime.");
-            await loadPrivateData(user);
+            throw payErr;
           }
         } else {
           setMessage("Order placed. Please complete payment from your dashboard.");
           await loadPrivateData(user);
         }
       } else {
+        // COD / cash: order is placed, payment collected at counter
         await loadPrivateData(user);
-        setMessage("Order placed successfully.");
+        setMessage("Order confirmed! Please pay at the canteen counter when collecting.");
       }
       return order;
     } catch (err) {
@@ -1708,11 +1914,28 @@ export default function App() {
   const loadPublicData = async () => {
     setPublicDataLoaded(false);
     try {
-      const requests = [fetchDepartments(), fetchMenuItems()];
-      const [departments, menuItems] = await Promise.all(requests);
-      setData((current) => ({ ...current, departments, menuItems }));
-      localStorage.setItem(PUBLIC_DEPARTMENTS_CACHE_KEY, JSON.stringify(departments));
-      localStorage.setItem(PUBLIC_MENU_CACHE_KEY, JSON.stringify(menuItems));
+      const [departmentsResult, menuItemsResult] = await Promise.allSettled([
+        fetchDepartments(),
+        fetchMenuItems(),
+      ]);
+
+      const update = {};
+      if (departmentsResult.status === "fulfilled") {
+        update.departments = departmentsResult.value;
+        localStorage.setItem(PUBLIC_DEPARTMENTS_CACHE_KEY, JSON.stringify(departmentsResult.value));
+      }
+      if (menuItemsResult.status === "fulfilled") {
+        update.menuItems = menuItemsResult.value;
+        localStorage.setItem(PUBLIC_MENU_CACHE_KEY, JSON.stringify(menuItemsResult.value));
+      }
+
+      if (Object.keys(update).length) {
+        setData((current) => ({ ...current, ...update }));
+      }
+
+      if (!update.menuItems) {
+        throw new Error("Unable to load public menu items.");
+      }
     } catch {
       try {
         const cachedDepartments = JSON.parse(localStorage.getItem(PUBLIC_DEPARTMENTS_CACHE_KEY) || "[]");
@@ -1733,8 +1956,15 @@ export default function App() {
   };
 
   const refreshMenuAndDepartments = async () => {
-    const [departments, menuItems] = await Promise.all([fetchDepartments(), fetchMenuItems()]);
-    setData((current) => ({ ...current, departments, menuItems }));
+    const [departmentsResult, menuItemsResult] = await Promise.allSettled([
+      fetchDepartments(),
+      fetchMenuItems(),
+    ]);
+    setData((current) => ({
+      ...current,
+      departments: departmentsResult.status === "fulfilled" ? departmentsResult.value : current.departments,
+      menuItems: menuItemsResult.status === "fulfilled" ? menuItemsResult.value : current.menuItems,
+    }));
   };
 
   const refreshOrdersAndPayments = async () => {
@@ -1787,13 +2017,34 @@ export default function App() {
       } else {
         requests.push(fetchMyEmployeeProfile());
       }
-      const [departments, menuItems, orders, payments, extra1, extra2, extra3, extra4, extra5] = await Promise.all(requests);
+
+      const results = await Promise.allSettled(requests);
+      const departmentsResult = results[0];
+      const menuItemsResult = results[1];
+      const ordersResult = results[2];
+      const paymentsResult = results[3];
+      const extraResults = results.slice(4);
+
+      const departments = departmentsResult.status === "fulfilled" ? departmentsResult.value : data.departments;
+      const menuItems = menuItemsResult.status === "fulfilled" ? menuItemsResult.value : data.menuItems;
+      const orders = ordersResult.status === "fulfilled" ? ordersResult.value : data.orders;
+      const payments = paymentsResult.status === "fulfilled" ? paymentsResult.value : data.payments;
+
       if (currentUser.role === "admin") {
-        setData({ departments, menuItems, orders, payments, employees: extra1, stats: extra2, reports: { daily: extra3, monthly: extra4, weekly: extra5 }, employeeProfile: currentUser.employee_profile || null });
+        const employees = extraResults[0]?.status === "fulfilled" ? extraResults[0].value : data.employees;
+        const stats = extraResults[1]?.status === "fulfilled" ? extraResults[1].value : data.stats;
+        const reports = {
+          daily: extraResults[2]?.status === "fulfilled" ? extraResults[2].value : data.reports.daily,
+          monthly: extraResults[3]?.status === "fulfilled" ? extraResults[3].value : data.reports.monthly,
+          weekly: extraResults[4]?.status === "fulfilled" ? extraResults[4].value : data.reports.weekly,
+        };
+        setData({ departments, menuItems, orders, payments, employees, stats, reports, employeeProfile: currentUser.employee_profile || null });
       } else if (currentUser.role === "staff") {
-        setData({ departments, menuItems, orders, payments, employees: [], stats: extra1, reports: { daily: null, monthly: null, weekly: null }, employeeProfile: null });
+        const stats = extraResults[0]?.status === "fulfilled" ? extraResults[0].value : data.stats;
+        setData({ departments, menuItems, orders, payments, employees: [], stats, reports: { daily: null, monthly: null, weekly: null }, employeeProfile: null });
       } else {
-        setData({ departments, menuItems, orders, payments, employees: extra1 ? [extra1] : [], stats: null, reports: { daily: null, monthly: null, weekly: null }, employeeProfile: extra1 || null });
+        const employeeProfile = extraResults[0]?.status === "fulfilled" ? extraResults[0].value : data.employeeProfile;
+        setData({ departments, menuItems, orders, payments, employees: employeeProfile ? [employeeProfile] : [], stats: null, reports: { daily: null, monthly: null, weekly: null }, employeeProfile });
       }
       setError("");
     } catch (err) {
@@ -1818,6 +2069,34 @@ export default function App() {
     };
     bootstrap();
   }, []);
+
+  useEffect(() => {
+    setCartItems(readCartFromStorage(user));
+
+    let cancelled = false;
+
+    const hydrateCart = async () => {
+      if (!user || user.role !== "employee") {
+        return;
+      }
+
+      try {
+        // On login/refresh, backend cart is the source of truth for employees.
+        const items = await fetchCartItems();
+        if (cancelled) return;
+        setCartItems(items);
+        writeCartToStorage(user, items);
+      } catch {
+        // keep cached cart if fetch fails
+      }
+    };
+
+    hydrateCart();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
 
   useEffect(() => {
     if (!paymentResult) return;
@@ -1854,10 +2133,32 @@ export default function App() {
     setAuthLoading(true);
     setError("");
     try {
+      const guestCart = readCartFromStorage(null);
+      const shouldResumeCheckout = hasCheckoutIntent();
       const response = await login(credentials);
+
+      let nextUserCart = [];
+      if (response.user.role === "employee") {
+        // Only merge the guest cart when the user is resuming checkout intentionally.
+        if (shouldResumeCheckout && guestCart.length) {
+          nextUserCart = await syncCartItems(
+            guestCart.map((item) => ({
+              user_id: response.user.id,
+              menu_item_id: item.menu_item,
+              quantity: item.quantity,
+            }))
+          );
+        } else {
+          nextUserCart = await fetchCartItems();
+        }
+      }
+
+      writeCartToStorage(response.user, nextUserCart);
+      localStorage.removeItem(GUEST_CART_KEY);
+      setCartItems(nextUserCart);
       setUser(response.user);
 
-      const shouldOpenCheckout = hasCheckoutIntent() && cartItems.length > 0;
+      const shouldOpenCheckout = shouldResumeCheckout && nextUserCart.length > 0;
       setActiveTab("overview");
       setMessage("Signed in successfully.");
       await loadPrivateData(response.user);
@@ -1875,9 +2176,31 @@ export default function App() {
     setAuthLoading(true);
     setError("");
     try {
+      const guestCart = readCartFromStorage(null);
+      const shouldResumeCheckout = hasCheckoutIntent();
       const response = await register(payload);
+
+      let nextUserCart = [];
+      if (response.user.role === "employee") {
+        // New employees also get the guest cart only when continuing a checkout flow.
+        if (shouldResumeCheckout && guestCart.length) {
+          nextUserCart = await syncCartItems(
+            guestCart.map((item) => ({
+              user_id: response.user.id,
+              menu_item_id: item.menu_item,
+              quantity: item.quantity,
+            }))
+          );
+        } else {
+          nextUserCart = await fetchCartItems();
+        }
+      }
+
+      writeCartToStorage(response.user, nextUserCart);
+      localStorage.removeItem(GUEST_CART_KEY);
+      setCartItems(nextUserCart);
       setUser(response.user);
-      const shouldOpenCheckout = hasCheckoutIntent() && cartItems.length > 0;
+      const shouldOpenCheckout = shouldResumeCheckout && nextUserCart.length > 0;
       setActiveTab("overview");
       setMessage("Registration completed successfully.");
       await loadPrivateData(response.user);
@@ -1893,6 +2216,8 @@ export default function App() {
 
   const handleLogout = async () => {
     await logout();
+    localStorage.removeItem(GUEST_CART_KEY);
+    setCartItems(readCartFromStorage(null));
     setUser(null);
     setData(initialData);
     setActiveTab("overview");
@@ -1918,7 +2243,7 @@ export default function App() {
   };
 
   const handleCreateMenu = async (payload) => {
-    await createMenuItem(buildFormData(payload));
+    await createMenuItem(buildFormData(normalizeMenuPayload(payload)));
     setMessage("Menu item added successfully.");
     await Promise.all([refreshMenuAndDepartments(), refreshAdminSummary()]);
   };
@@ -1946,14 +2271,16 @@ export default function App() {
 
   const handleUpdateMenu = async (id, payload) => {
     try {
+      const normalizedPayload = normalizeMenuPayload(payload);
       // Use JSON (not FormData) for boolean/text-only payloads so booleans aren't coerced to strings
-      const hasFile = Object.values(payload).some((v) => v instanceof File);
-      const body = hasFile ? buildFormData(payload) : payload;
+      const hasFile = Object.values(normalizedPayload).some((v) => v instanceof File);
+      const body = hasFile ? buildFormData(normalizedPayload) : normalizedPayload;
       await updateMenuItem(id, body);
       setMessage("Menu item updated.");
       await Promise.all([refreshMenuAndDepartments(), refreshAdminSummary()]);
     } catch (err) {
       setError(getApiError(err, "Update failed."));
+      throw err;
     }
   };
 
@@ -2008,9 +2335,11 @@ export default function App() {
         window.location.href = response.payment_url;
         return;
       }
-      setError("Payment gateway did not return a payment URL.");
+      throw new Error("Payment gateway did not return a payment URL.");
     } catch (err) {
-      setError(getApiError(err, "Unable to start SSLCommerz payment."));
+      const errMsg = getApiError(err, "Unable to start SSLCommerz payment.");
+      setError(errMsg);
+      throw err;
     }
   };
 

@@ -29,7 +29,31 @@ export function clearTokens() {
   localStorage.removeItem(ACCESS_TOKEN_KEY);
   localStorage.removeItem(REFRESH_TOKEN_KEY);
   delete api.defaults.headers.common.Authorization;
+  delete api.defaults.headers.common["Authorization"];
 }
+
+api.interceptors.request.use(
+  (config) => {
+    const token = getAccessToken();
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+    return config;
+  },
+  (error) => Promise.reject(error)
+);
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (error.response && error.response.status === 401) {
+      if (error.config && !error.config.url.includes("/auth/login/")) {
+        clearTokens();
+      }
+    }
+    return Promise.reject(error);
+  }
+);
 
 const existingToken = getAccessToken();
 if (existingToken) {
@@ -58,6 +82,11 @@ export const logout = async () => {
 };
 
 export const fetchProfile = async () => (await api.get("/auth/profile/")).data;
+export const fetchCartItems = async () => (await api.get("/cart/")).data;
+export const upsertCartItem = async (payload) => (await api.post("/cart/upsert/", payload)).data;
+export const deleteCartItem = async (cartItemId) => (await api.delete(`/cart/${cartItemId}/`)).data;
+export const clearCartItems = async () => (await api.delete("/cart/clear/")).data;
+export const syncCartItems = async (items) => (await api.post("/cart/sync/", { items })).data;
 export const fetchEmployees = async () => (await api.get("/employees/")).data;
 export const fetchMyEmployeeProfile = async () => (await api.get("/employees/me/")).data;
 export const updateMyEmployeeProfile = async (payload) => (await api.patch("/employees/me/", payload)).data;

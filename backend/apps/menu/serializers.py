@@ -7,6 +7,8 @@ class MenuItemSerializer(serializers.ModelSerializer):
     meal_type_display = serializers.CharField(source="get_meal_type_display", read_only=True)
     image = serializers.FileField(required=False, allow_null=True, use_url=False)
     is_available = serializers.BooleanField(required=False, default=True)
+    discounted_price = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    has_discount = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = MenuItem
@@ -17,6 +19,9 @@ class MenuItemSerializer(serializers.ModelSerializer):
             "meal_type_display",
             "description",
             "price",
+            "discount_percentage",
+            "discounted_price",
+            "has_discount",
             "availability_date",
             "is_available",
             "image",
@@ -24,6 +29,13 @@ class MenuItemSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
+
+    def validate_discount_percentage(self, value):
+        if value is None:
+            return 0
+        if value < 0 or value > 100:
+            raise serializers.ValidationError("Discount percentage must be between 0 and 100.")
+        return value
 
     def _resolve_image(self, obj):
         request = self.context.get("request")

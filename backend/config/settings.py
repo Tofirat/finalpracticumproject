@@ -21,6 +21,7 @@ INSTALLED_APPS = [
     "rest_framework",
     "rest_framework_simplejwt.token_blacklist",
     "apps.users",
+    "apps.cart",
     "apps.departments",
     "apps.employees",
     "apps.menu",
